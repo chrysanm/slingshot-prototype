@@ -33,7 +33,7 @@ button.main{background:#2bb7e3;border-color:#2bb7e3;color:#04121a;font-weight:70
 <script id="sim">
 // ---- Pure game rules: no drawing or input here, so this part can be tested and ported to Unity ----
 const C = { W:400, H:700, DT:1/60, V:120, GROW:1, RATE:2, CAP:60, R:30,
-            CORE:20, RING:66, PULL:10, CLASH:9, LIFE:10, SLOW:0.15 };
+            CORE:20, RING:66, PULL:10, CLASH:22, EAT:170, WARN:1.5, LIFE:10, SLOW:0.15 };
 const ME = 1, FOE = 2, NONE = 0;
 
 const LEVELS = [
@@ -49,14 +49,18 @@ const LEVELS = [
     hint:'Head on, you are evenly matched. Find a better route.',
     planets:[[90,570,ME,20],[310,140,FOE,20]], holes:[[160,360]],
     ai:{first:4,every:3,min:10,sling:false} },
+  { name:'Feeding time', par:50,
+    hint:'This black hole gets hungry. When its ring turns red it eats every ball inside, so time your stream.',
+    planets:[[310,570,ME,20],[90,140,FOE,20]], holes:[[240,360,{every:9,last:2}]],
+    ai:{first:5,every:3,min:10,sling:false} },
   { name:'Crossfire', par:60,
-    hint:'Opposing balls cancel out. Your stream is also a shield.',
+    hint:'Streams that cross cancel out, so yours is also a shield. A charged ball breaks through one normal ball.',
     planets:[[200,570,ME,25],[65,430,NONE,8],[335,430,NONE,8],[70,140,FOE,18],[330,140,FOE,18]], holes:[[110,350],[290,350]],
     ai:{first:6,every:3,min:14,sling:false} },
   { name:'Moving target', par:60,
     hint:'Planets orbit, and this enemy knows how to slingshot.',
     planets:[[200,590,ME,25],[0,0,NONE,8,{orbit:[200,340,145,0.22,0]}],
-             [0,0,NONE,8,{orbit:[200,340,145,0.22,Math.PI],rich:true}],[200,120,FOE,25]], holes:[[200,340]],
+             [0,0,NONE,8,{orbit:[200,340,145,0.22,Math.PI],rich:true}],[200,120,FOE,25]], holes:[[200,340,{every:11,last:2}]],
     ai:{first:5,every:3,min:12,sling:true} },
 ];
 
@@ -66,11 +70,13 @@ function posAt(p,t){ if(!p.orbit) return p; const [x,y,r,w,a]=p.orbit; return {x
 function newGame(i){
   const L=LEVELS[i];
   const s={ level:i, t:0, balls:[], events:[], wasted:0, over:0, ai:L.ai, nextThink:L.ai.first,
-    holes:L.holes.map(([x,y])=>({x,y})),
+    holes:L.holes.map(([x,y,eat])=>({x,y,eat})),
     planets:L.planets.map(([x,y,owner,n,o],id)=>({id,x,y,owner,n,orbit:o&&o.orbit,rich:!!(o&&o.rich),stream:null,cd:0})) };
   s.planets.forEach(p=>place(p,0));
   return s;
 }
+// Hungry holes run on a fixed cycle: calm, then a warning, then feeding
+function mood(h,t){ if(!h.eat) return ''; const left=h.eat.every-t%h.eat.every; return left<=h.eat.last?'eat':left<=h.eat.last+C.WARN?'warn':''; }
 function makeBall(p,ang){ return {x:p.x,y:p.y,vx:Math.cos(ang)*C.V,vy:Math.sin(ang)*C.V,age:0,charged:false,src:p.id,owner:p.owner}; }
 
 // Advance one ball. Returns null, 'hole', 'out', or the planet it hit. The aim preview uses this too, so it is exact.
@@ -80,7 +86,7 @@ function moveBall(s,b,t){
   b.vx+=ax*C.DT; b.vy+=ay*C.DT;
   const v=Math.hypot(b.vx,b.vy)||1; b.vx*=C.V/v; b.vy*=C.V/v;   // gravity steers, speed stays constant
   b.x+=b.vx*C.DT; b.y+=b.vy*C.DT; b.age+=C.DT;
-  for(const h of s.holes){ const r=Math.hypot(h.x-b.x,h.y-b.y); if(r<C.CORE) return 'hole'; if(r<C.RING) b.charged=true; }
+  for(const h of s.holes){ const r=Math.hypot(h.x-b.x,h.y-b.y); if(r<C.CORE) return 'hole'; if(r<C.RING&&!b.spent) b.charged=true; }
   for(const p of s.planets){ if(p.id===b.src&&b.age<0.6) continue; const q=posAt(p,t); if(Math.hypot(q.x-b.x,q.y-b.y)<C.R) return p; }
   if(b.age>C.LIFE||b.x<-60||b.x>C.W+60||b.y<-60||b.y>C.H+60) return 'out';
   return null;
@@ -120,7 +126,11 @@ function step(s){
   }
   if(s.t>=s.nextThink){ s.nextThink=s.t+s.ai.every; think(s,FOE,s.ai); }
   for(const b of s.balls){
-    const e=moveBall(s,b,s.t); if(!e) continue;
+    if(!b.eaten) b.eaten=s.holes.find(h=>mood(h,s.t)==='eat'&&Math.hypot(h.x-b.x,h.y-b.y)<C.RING);
+    let e=null;
+    if(b.eaten){ const dx=b.eaten.x-b.x,dy=b.eaten.y-b.y,r=Math.hypot(dx,dy)||1; b.vx=dx/r*C.EAT; b.vy=dy/r*C.EAT; b.x+=b.vx*C.DT; b.y+=b.vy*C.DT; if(r<C.CORE) e='hole'; }
+    else e=moveBall(s,b,s.t);
+    if(!e) continue;
     b.dead=true;
     if(typeof e==='string'){ if(b.owner===ME) s.wasted++; s.events.push({k:e,x:b.x,y:b.y,o:b.owner}); continue; }
     if(e.owner===b.owner){ e.n=Math.min(C.CAP,e.n+1); s.events.push({k:'join',x:b.x,y:b.y,o:b.owner}); }
@@ -129,9 +139,13 @@ function step(s){
       if(e.n<=0){ e.owner=b.owner; e.n=1; e.stream=null; s.events.push({k:'take',x:e.x,y:e.y,o:b.owner}); }
     }
   }
-  for(const a of s.balls){ if(a.dead||a.owner!==ME) continue;
-    for(const b of s.balls){ if(b.dead||b.owner!==FOE) continue;
-      if(Math.hypot(a.x-b.x,a.y-b.y)<C.CLASH){ a.dead=b.dead=true; s.events.push({k:'clash',x:a.x,y:a.y,o:0}); break; } } }
+  for(const a of s.balls){ if(a.dead||a.eaten||a.owner!==ME) continue;
+    for(const b of s.balls){ if(b.dead||b.eaten||b.owner!==FOE) continue;
+      if(Math.hypot(a.x-b.x,a.y-b.y)<C.CLASH){
+        // Equal balls cancel. A charged ball beats a normal one but loses its charge for good.
+        const ac=a.charged,bc=b.charged; s.events.push({k:'clash',x:a.x,y:a.y,x2:b.x,y2:b.y,o:0});
+        if(ac&&!bc){ b.dead=true; a.charged=false; a.spent=true; } else if(bc&&!ac){ a.dead=true; b.charged=false; b.spent=true; } else a.dead=b.dead=true;
+        if(a.dead) break; } } }
   s.balls=s.balls.filter(b=>!b.dead);
   const has=o=>s.planets.some(p=>p.owner===o);
   if(!has(FOE)) s.over=ME; else if(!has(ME)) s.over=FOE;
@@ -145,7 +159,7 @@ const $=id=>document.getElementById(id), cv=$('c'), g=cv.getContext('2d');
 const COL=['#8c96b5','#3fd0ff','#ff6b5e'], GOLD='#ffd05a';
 let S=null, aim=null, fx=[], shake=0, acc=0, last=0, ended=false, pulse=0;
 const sky=Array.from({length:90},()=>[Math.random()*C.W,Math.random()*C.H,Math.random()*1.3+.3]);
-let store={}; try{store=JSON.parse(localStorage.getItem('slingshot')||'{}')}catch(e){}
+let store={}; try{store=JSON.parse(localStorage.getItem('slingshot2')||'{}')}catch(e){}
 
 let ac=null;
 function beep(f,d,v=.05,type='sine',to=f){ if(!ac||ac.state!=='running')return; const o=ac.createOscillator(),a=ac.createGain(),t=ac.currentTime;
@@ -161,7 +175,7 @@ function menu(){
 }
 function finish(){
   ended=true; aim=null; const i=S.level,win=S.over===ME,n=win?stars(S):0,p=$('panel'),L=LEVELS[i];
-  if(win){ store[i]=Math.max(store[i]||0,n); try{localStorage.setItem('slingshot',JSON.stringify(store))}catch(e){} beep(440,.5,.08,'triangle',990); } else beep(220,.6,.08,'triangle',70);
+  if(win){ store[i]=Math.max(store[i]||0,n); try{localStorage.setItem('slingshot2',JSON.stringify(store))}catch(e){} beep(440,.5,.08,'triangle',990); } else beep(220,.6,.08,'triangle',70);
   const more=win&&i+1<LEVELS.length;
   setTimeout(()=>{ if(!ended||S.level!==i||!S.over) return; p.hidden=false;
     p.innerHTML=`<h1>${win?'Captured':'Overrun'}</h1>`+(win?`<div class="stars">${'★'.repeat(n)+'☆'.repeat(3-n)}</div>`:'')+
@@ -195,7 +209,7 @@ function burst(x,y,col,n,sp){ for(let i=0;i<n;i++){ const a=Math.random()*7,v=sp
 function handle(ev){
   if(ev.k==='hit'){ burst(ev.x,ev.y,ev.c?GOLD:COL[ev.o],ev.c?8:4,ev.c?110:65); beep(ev.c?620:400,.07,ev.c?.04:.02,'square',ev.c?300:260); if(ev.c) shake=Math.max(shake,2); }
   if(ev.k==='join') burst(ev.x,ev.y,COL[ev.o],3,40);
-  if(ev.k==='clash'){ burst(ev.x,ev.y,'#ffffff',5,70); beep(900,.04,.015,'square',500); }
+  if(ev.k==='clash'){ fx.push({zap:1,x:ev.x,y:ev.y,x2:ev.x2,y2:ev.y2,l:.16,m:.16,col:'#ffffff'}); burst((ev.x+ev.x2)/2,(ev.y+ev.y2)/2,'#ffffff',5,70); beep(900,.04,.015,'square',500); }
   if(ev.k==='hole') burst(ev.x,ev.y,'#a06bff',4,30);
   if(ev.k==='take'){ burst(ev.x,ev.y,COL[ev.o],30,170); fx.push({ring:1,x:ev.x,y:ev.y,l:.6,m:.6,col:COL[ev.o]}); shake=7; ev.o===ME?beep(392,.3,.08,'triangle',784):beep(260,.35,.08,'sawtooth',90); }
 }
@@ -204,6 +218,14 @@ function path(tr,alpha){
   for(let i=0;i<tr.pts.length;i+=15){ const c=tr.pts[i+2]; g.globalAlpha=alpha; g.fillStyle=c?GOLD:'#dff6ff'; circle(tr.pts[i],tr.pts[i+1],c?2.8:2); g.fill(); }
   g.globalAlpha=1;
 }
+// Where the aimed path meets an enemy stream, judged by the spot both reach at the most similar time
+function clashPoint(tr){
+  const foes=S.planets.filter(p=>p.owner===FOE&&p.stream).map(p=>trace(S,p,p.stream.ang).pts);
+  let best=null,gap=1e9;
+  for(let i=0;i<tr.pts.length;i+=12) for(const f of foes) for(let j=0;j<f.length;j+=12)
+    if(Math.abs(i-j)<gap&&Math.hypot(tr.pts[i]-f[j],tr.pts[i+1]-f[j+1])<C.CLASH){ gap=Math.abs(i-j); best=[(tr.pts[i]+f[j])/2,(tr.pts[i+1]+f[j+1])/2]; }
+  return best;
+}
 function draw(){
   g.setTransform(1,0,0,1,0,0); g.fillStyle='#070a16'; g.fillRect(0,0,cv.width,cv.height);
   const sx=(Math.random()-.5)*shake,sy=(Math.random()-.5)*shake; g.setTransform(view.k,0,0,view.k,view.x+sx*view.k,view.y+sy*view.k);
@@ -211,13 +233,16 @@ function draw(){
   if(!S) return;
   for(const h of S.holes){
     const gr=g.createRadialGradient(h.x,h.y,C.CORE,h.x,h.y,130); gr.addColorStop(0,'#7a45ff66'); gr.addColorStop(1,'#7a45ff00'); g.fillStyle=gr; circle(h.x,h.y,130); g.fill();
-    g.fillStyle='#ffd05a1f'; circle(h.x,h.y,C.RING); g.fill();
-    g.strokeStyle=GOLD; g.lineWidth=1.5; g.setLineDash([7,6]); g.lineDashOffset=-pulse*14; circle(h.x,h.y,C.RING); g.stroke(); g.setLineDash([]);
+    const m=mood(h,S.t),hot=m==='eat'||(m==='warn'&&Math.sin(pulse*18)>0),rc=hot?'#ff4d5e':GOLD;
+    g.fillStyle=m==='eat'?'#ff4d5e45':'#ffd05a1f'; circle(h.x,h.y,C.RING); g.fill();
+    if(m==='eat') for(let i=0;i<3;i++){ const q=1-((pulse*1.6+i/3)%1); g.strokeStyle='#ff4d5e'; g.lineWidth=2; g.globalAlpha=1-q; circle(h.x,h.y,C.CORE+q*(C.RING-C.CORE)); g.stroke(); g.globalAlpha=1; }
+    g.strokeStyle=rc; g.lineWidth=hot?3:1.5; g.setLineDash([7,6]); g.lineDashOffset=-pulse*14; circle(h.x,h.y,C.RING); g.stroke(); g.setLineDash([]);
     for(let i=0;i<3;i++){ g.strokeStyle=['#ff9d5c','#c06bff','#5f8bff'][i]; g.lineWidth=2; g.beginPath(); g.arc(h.x,h.y,C.CORE+4+i*5,pulse*(2.4-i*.5)+i*2,pulse*(2.4-i*.5)+i*2+3.6); g.stroke(); }
     g.fillStyle='#000'; circle(h.x,h.y,C.CORE); g.fill();
   }
   for(const p of S.planets) if(p.orbit){ g.strokeStyle='#ffffff14'; g.lineWidth=1; circle(p.orbit[0],p.orbit[1],p.orbit[2]); g.stroke(); }
-  let tr=null; if(aim&&Math.hypot(aim.x-aim.p.x,aim.y-aim.p.y)>C.R+8){ tr=aimed(aim).tr; path(tr,.95); }
+  let tr=null; if(aim&&Math.hypot(aim.x-aim.p.x,aim.y-aim.p.y)>C.R+8){ tr=aimed(aim).tr; path(tr,.95);
+    const x=clashPoint(tr); if(x){ g.strokeStyle='#ff6b5e'; g.lineWidth=4; g.beginPath(); g.moveTo(x[0]-8,x[1]-8); g.lineTo(x[0]+8,x[1]+8); g.moveTo(x[0]+8,x[1]-8); g.lineTo(x[0]-8,x[1]+8); g.stroke(); } }
   for(const b of S.balls){
     g.strokeStyle=b.charged?GOLD:COL[b.owner]; g.globalAlpha=.4; g.lineWidth=3; g.beginPath(); g.moveTo(b.x,b.y); g.lineTo(b.x-b.vx*.09,b.y-b.vy*.09); g.stroke(); g.globalAlpha=1;
     if(b.charged){ g.fillStyle=GOLD; circle(b.x,b.y,6.5); g.fill(); }
@@ -232,7 +257,7 @@ function draw(){
     if((aim&&aim.p===p)||(tr&&tr.target===p)){ g.strokeStyle=tr&&tr.target===p&&tr.charged&&p.owner!==ME?GOLD:'#fff'; g.lineWidth=2.5; circle(p.x,p.y,C.R+10+Math.sin(pulse*7)*2); g.stroke(); }
     g.font='700 18px system-ui,sans-serif'; g.textAlign='center'; g.textBaseline='middle'; g.lineWidth=4; g.strokeStyle='#070a16cc'; const n=Math.floor(p.n)+''; g.strokeText(n,p.x,p.y+1); g.fillStyle='#fff'; g.fillText(n,p.x,p.y+1);
   }
-  for(const f of fx){ g.globalAlpha=Math.max(0,f.l/f.m); if(f.ring){ g.strokeStyle=f.col; g.lineWidth=4; circle(f.x,f.y,C.R+(1-f.l/f.m)*70); g.stroke(); } else { g.fillStyle=f.col; circle(f.x,f.y,2.2); g.fill(); } } g.globalAlpha=1;
+  for(const f of fx){ g.globalAlpha=Math.max(0,f.l/f.m); if(f.zap){ g.strokeStyle=f.col; g.lineWidth=3; g.beginPath(); g.moveTo(f.x,f.y); g.lineTo(f.x2,f.y2); g.stroke(); } else if(f.ring){ g.strokeStyle=f.col; g.lineWidth=4; circle(f.x,f.y,C.R+(1-f.l/f.m)*70); g.stroke(); } else { g.fillStyle=f.col; circle(f.x,f.y,2.2); g.fill(); } } g.globalAlpha=1;
 }
 function frame(now){
   const dt=Math.min(.05,(now-last)/1000||0); last=now; pulse+=dt;
@@ -241,7 +266,7 @@ function frame(now){
     acc+=dt*(aim?C.SLOW:1);
     while(acc>=C.DT){ acc-=C.DT; step(S); S.events.forEach(handle); S.events=[]; if(S.over){ finish(); break; } }
   }
-  for(const f of fx){ f.l-=dt; if(!f.ring){ f.x+=f.vx*dt; f.y+=f.vy*dt; } } fx=fx.filter(f=>f.l>0); shake*=Math.pow(.002,dt);
+  for(const f of fx){ f.l-=dt; if(!f.ring&&!f.zap){ f.x+=f.vx*dt; f.y+=f.vy*dt; } } fx=fx.filter(f=>f.l>0); shake*=Math.pow(.002,dt);
   draw(); requestAnimationFrame(frame);
 }
 menu(); requestAnimationFrame(frame);
