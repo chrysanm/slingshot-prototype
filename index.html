@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Slingshot prototype</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#070a16;color:#e8edff;font:15px system-ui,sans-serif;overflow:hidden;overscroll-behavior:none}
+#wrap{position:relative;height:100dvh;max-width:calc(100dvh*4/7);margin:auto}
+canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;display:block}
+#hud{position:absolute;top:0;left:0;right:0;padding:10px 12px;display:flex;gap:8px;align-items:center;pointer-events:none}
+#hud b{flex:1;text-align:center;font-weight:600}
+#hint{position:absolute;left:16px;right:16px;bottom:12px;text-align:center;color:#aab6de;pointer-events:none;font-size:14px;line-height:1.35}
+button{font:inherit;color:#e8edff;background:#1a2342;border:1px solid #34406e;border-radius:10px;padding:9px 14px;cursor:pointer;pointer-events:auto}
+button.main{background:#2bb7e3;border-color:#2bb7e3;color:#04121a;font-weight:700}
+#panel{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;text-align:center;background:#070a16d9}
+#panel[hidden]{display:none}
+#panel h1{margin:0;font-size:30px}#panel p{margin:0;color:#aab6de;max-width:310px;line-height:1.45}
+.list{display:flex;flex-direction:column;gap:8px;width:min(290px,100%)}
+.list button{display:flex;justify-content:space-between}
+.stars{font-size:32px;color:#ffd05a;letter-spacing:5px}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c"></canvas>
+  <div id="hud"><button id="menu">Levels</button><b id="title"></b><button id="retry">Restart</button></div>
+  <div id="hint"></div>
+  <div id="panel"></div>
+</div>
+
+<script id="sim">
+// ---- Pure game rules: no drawing or input here, so this part can be tested and ported to Unity ----
+const C = { W:400, H:700, DT:1/60, V:120, GROW:1, RATE:2, CAP:60, R:30,
+            CORE:20, RING:66, PULL:10, CLASH:9, LIFE:10, SLOW:0.15 };
+const ME = 1, FOE = 2, NONE = 0;
+
+const LEVELS = [
+  { name:'First contact', par:40,
+    hint:'Drag from your blue planet to aim. Release to stream. Take the grey planet, then the red one.',
+    planets:[[200,560,ME,20],[80,370,NONE,8],[290,150,FOE,12]], holes:[],
+    ai:{first:15,every:4,min:16,sling:false} },
+  { name:'Round the bend', par:35,
+    hint:'Black holes swallow direct shots but bend near misses. Passing through the gold ring doubles your damage.',
+    planets:[[200,580,ME,20],[335,450,NONE,10],[200,130,FOE,20]], holes:[[200,350]],
+    ai:{first:12,every:4,min:20,sling:false} },
+  { name:'The fair fight', par:45,
+    hint:'Head on, you are evenly matched. Find a better route.',
+    planets:[[90,570,ME,20],[310,140,FOE,20]], holes:[[160,360]],
+    ai:{first:4,every:3,min:10,sling:false} },
+  { name:'Crossfire', par:60,
+    hint:'Opposing balls cancel out. Your stream is also a shield.',
+    planets:[[200,570,ME,25],[65,430,NONE,8],[335,430,NONE,8],[70,140,FOE,18],[330,140,FOE,18]], holes:[[110,350],[290,350]],
+    ai:{first:6,every:3,min:14,sling:false} },
+  { name:'Moving target', par:60,
+    hint:'Planets orbit, and this enemy knows how to slingshot.',
+    planets:[[200,590,ME,25],[0,0,NONE,8,{orbit:[200,340,145,0.22,0]}],
+             [0,0,NONE,8,{orbit:[200,340,145,0.22,Math.PI],rich:true}],[200,120,FOE,25]], holes:[[200,340]],
+    ai:{first:5,every:3,min:12,sling:true} },
+];
+
+function place(p,t){ if(p.orbit){ const [x,y,r,w,a]=p.orbit; p.x=x+r*Math.cos(a+w*t); p.y=y+r*Math.sin(a+w*t); } }
+function posAt(p,t){ if(!p.orbit) return p; const [x,y,r,w,a]=p.orbit; return {x:x+r*Math.cos(a+w*t), y:y+r*Math.sin(a+w*t)}; }
+
+function newGame(i){
+  const L=LEVELS[i];
+  const s={ level:i, t:0, balls:[], events:[], wasted:0, over:0, ai:L.ai, nextThink:L.ai.first,
+    holes:L.holes.map(([x,y])=>({x,y})),
+    planets:L.planets.map(([x,y,owner,n,o],id)=>({id,x,y,owner,n,orbit:o&&o.orbit,rich:!!(o&&o.rich),stream:null,cd:0})) };
+  s.planets.forEach(p=>place(p,0));
+  return s;
+}
+function makeBall(p,ang){ return {x:p.x,y:p.y,vx:Math.cos(ang)*C.V,vy:Math.sin(ang)*C.V,age:0,charged:false,src:p.id,owner:p.owner}; }
+
+// Advance one ball. Returns null, 'hole', 'out', or the planet it hit. The aim preview uses this too, so it is exact.
+function moveBall(s,b,t){
+  let ax=0,ay=0;
+  for(const h of s.holes){ const dx=h.x-b.x,dy=h.y-b.y,r=Math.hypot(dx,dy)||1,k=C.PULL*C.V*C.V/(r*r*r); ax+=dx*k; ay+=dy*k; }
+  b.vx+=ax*C.DT; b.vy+=ay*C.DT;
+  const v=Math.hypot(b.vx,b.vy)||1; b.vx*=C.V/v; b.vy*=C.V/v;   // gravity steers, speed stays constant
+  b.x+=b.vx*C.DT; b.y+=b.vy*C.DT; b.age+=C.DT;
+  for(const h of s.holes){ const r=Math.hypot(h.x-b.x,h.y-b.y); if(r<C.CORE) return 'hole'; if(r<C.RING) b.charged=true; }
+  for(const p of s.planets){ if(p.id===b.src&&b.age<0.6) continue; const q=posAt(p,t); if(Math.hypot(q.x-b.x,q.y-b.y)<C.R) return p; }
+  if(b.age>C.LIFE||b.x<-60||b.x>C.W+60||b.y<-60||b.y>C.H+60) return 'out';
+  return null;
+}
+function trace(s,p,ang){
+  const b=makeBall(p,ang),pts=[]; let end=null,t=s.t;
+  while(!end){ t+=C.DT; end=moveBall(s,b,t); pts.push(b.x,b.y,b.charged?1:0); }
+  return {pts,end,charged:b.charged,time:b.age,target:typeof end==='object'?end:null};
+}
+function setStream(p,ang,target){ p.stream=ang===null?null:{ang,target}; }
+
+function think(s,who,cfg){
+  for(const p of s.planets){
+    if(p.owner!==who||p.n<cfg.min) continue;
+    const N=180,res=[];
+    for(let i=0;i<N;i++){ const a=i/N*Math.PI*2,r=trace(s,p,a); res.push({a,r,key:r.target?r.target.id+(r.charged?'c':'d'):''}); }
+    let best=null,bs=-1e9;
+    for(let i=0;i<N;i++){
+      const {a,r,key}=res[i],q=r.target;
+      if(!q||q.owner===who||(r.charged&&!cfg.sling)) continue;
+      let v=(q.owner===NONE?34:40)-q.n*(r.charged?0.3:0.6)-r.time*2+(r.charged?15:0)+(q.rich?8:0);
+      if(res[(i+1)%N].key===key) v+=3; if(res[(i+N-1)%N].key===key) v+=3;
+      if(v>bs){bs=v;best={a,q};}
+    }
+    if(best) setStream(p,best.a,best.q.id);
+  }
+}
+function step(s){
+  if(s.over) return;
+  s.t+=C.DT;
+  for(const p of s.planets){
+    place(p,s.t);
+    if(p.owner!==NONE&&p.n<C.CAP) p.n=Math.min(C.CAP,p.n+C.GROW*(p.rich?2:1)*C.DT);
+    p.cd=Math.max(0,p.cd-C.DT);
+    if(p.stream&&p.cd<=0&&p.n>=1){ p.n-=1; p.cd=1/C.RATE; s.balls.push(makeBall(p,p.stream.ang)); }
+    if(p.owner===FOE&&p.stream&&(p.n<3||s.planets[p.stream.target].owner===FOE)) p.stream=null;
+  }
+  if(s.t>=s.nextThink){ s.nextThink=s.t+s.ai.every; think(s,FOE,s.ai); }
+  for(const b of s.balls){
+    const e=moveBall(s,b,s.t); if(!e) continue;
+    b.dead=true;
+    if(typeof e==='string'){ if(b.owner===ME) s.wasted++; s.events.push({k:e,x:b.x,y:b.y,o:b.owner}); continue; }
+    if(e.owner===b.owner){ e.n=Math.min(C.CAP,e.n+1); s.events.push({k:'join',x:b.x,y:b.y,o:b.owner}); }
+    else {
+      e.n-=b.charged?2:1; s.events.push({k:'hit',x:b.x,y:b.y,o:b.owner,c:b.charged});
+      if(e.n<=0){ e.owner=b.owner; e.n=1; e.stream=null; s.events.push({k:'take',x:e.x,y:e.y,o:b.owner}); }
+    }
+  }
+  for(const a of s.balls){ if(a.dead||a.owner!==ME) continue;
+    for(const b of s.balls){ if(b.dead||b.owner!==FOE) continue;
+      if(Math.hypot(a.x-b.x,a.y-b.y)<C.CLASH){ a.dead=b.dead=true; s.events.push({k:'clash',x:a.x,y:a.y,o:0}); break; } } }
+  s.balls=s.balls.filter(b=>!b.dead);
+  const has=o=>s.planets.some(p=>p.owner===o);
+  if(!has(FOE)) s.over=ME; else if(!has(ME)) s.over=FOE;
+}
+function stars(s){ return 1+(s.t<=LEVELS[s.level].par?1:0)+(s.wasted<=5?1:0); }
+</script>
+
+<script>
+// ---- Drawing, input and sound ----
+const $=id=>document.getElementById(id), cv=$('c'), g=cv.getContext('2d');
+const COL=['#8c96b5','#3fd0ff','#ff6b5e'], GOLD='#ffd05a';
+let S=null, aim=null, fx=[], shake=0, acc=0, last=0, ended=false, pulse=0;
+const sky=Array.from({length:90},()=>[Math.random()*C.W,Math.random()*C.H,Math.random()*1.3+.3]);
+let store={}; try{store=JSON.parse(localStorage.getItem('slingshot')||'{}')}catch(e){}
+
+let ac=null;
+function beep(f,d,v=.05,type='sine',to=f){ if(!ac||ac.state!=='running')return; const o=ac.createOscillator(),a=ac.createGain(),t=ac.currentTime;
+  o.type=type;o.frequency.setValueAtTime(f,t);o.frequency.exponentialRampToValueAtTime(to,t+d);a.gain.setValueAtTime(v,t);a.gain.exponentialRampToValueAtTime(.0001,t+d);
+  o.connect(a).connect(ac.destination);o.start();o.stop(t+d); }
+addEventListener('pointerdown',()=>{ ac=ac||new (window.AudioContext||window.webkitAudioContext)(); ac.resume(); });
+
+function start(i){ S=newGame(i); aim=null; fx=[]; ended=false; acc=0; $('panel').hidden=true; $('title').textContent=(i+1)+'. '+LEVELS[i].name; $('hint').textContent=LEVELS[i].hint; }
+function menu(){
+  S=S||newGame(1); ended=true; aim=null; const p=$('panel'); p.hidden=false;
+  p.innerHTML='<h1>Slingshot</h1><p>Take every red planet. The straight route is a fair fight. The clever route wins.</p><div class="list">'+
+    LEVELS.map((l,i)=>`<button data-l="${i}"><span>${i+1}. ${l.name}</span><span style="color:${GOLD}">${'★'.repeat(store[i]||0)}</span></button>`).join('')+'</div>';
+}
+function finish(){
+  ended=true; aim=null; const i=S.level,win=S.over===ME,n=win?stars(S):0,p=$('panel'),L=LEVELS[i];
+  if(win){ store[i]=Math.max(store[i]||0,n); try{localStorage.setItem('slingshot',JSON.stringify(store))}catch(e){} beep(440,.5,.08,'triangle',990); } else beep(220,.6,.08,'triangle',70);
+  const more=win&&i+1<LEVELS.length;
+  setTimeout(()=>{ if(!ended||S.level!==i||!S.over) return; p.hidden=false;
+    p.innerHTML=`<h1>${win?'Captured':'Overrun'}</h1>`+(win?`<div class="stars">${'★'.repeat(n)+'☆'.repeat(3-n)}</div>`:'')+
+      `<p>Time ${S.t.toFixed(0)}s (star at ${L.par}s)<br>Balls wasted ${S.wasted} (star at 5 or fewer)</p><div class="list">`+
+      (more?`<button class="main" data-l="${i+1}">Next level</button>`:'')+`<button data-l="${i}">${win?'Play again':'Try again'}</button><button data-m="1">Levels</button></div>`;
+  },700);
+}
+$('panel').onclick=e=>{ const b=e.target.closest('button'); if(!b)return; b.dataset.m?menu():start(+b.dataset.l); };
+$('menu').onclick=menu; $('retry').onclick=()=>S&&start(S.level);
+
+let view={k:1,x:0,y:0};
+function resize(){ const d=devicePixelRatio||1,r=cv.getBoundingClientRect(); cv.width=r.width*d; cv.height=r.height*d;
+  const k=Math.min(cv.width/C.W,cv.height/C.H); view={k,x:(cv.width-C.W*k)/2,y:(cv.height-C.H*k)/2,d}; }
+addEventListener('resize',resize); resize();
+function pt(e){ const r=cv.getBoundingClientRect(); return {x:((e.clientX-r.left)*view.d-view.x)/view.k,y:((e.clientY-r.top)*view.d-view.y)/view.k}; }
+
+cv.onpointerdown=e=>{ if(!S||ended||aim)return; const m=pt(e); let best=null,bd=48;
+  for(const p of S.planets){ const d=Math.hypot(p.x-m.x,p.y-m.y); if(p.owner===ME&&d<bd){best=p;bd=d;} }
+  if(best){ aim={p:best,id:e.pointerId,x:m.x,y:m.y,moved:false}; cv.setPointerCapture(e.pointerId); } };
+cv.onpointermove=e=>{ if(!aim||e.pointerId!==aim.id)return; const m=pt(e); aim.x=m.x; aim.y=m.y; if(Math.hypot(m.x-aim.p.x,m.y-aim.p.y)>C.R+8) aim.moved=true; };
+cv.onpointerup=e=>{ if(!aim||e.pointerId!==aim.id)return; const {p,moved}=aim,out=Math.hypot(aim.x-p.x,aim.y-p.y)>C.R+8;
+  if(p.owner===ME){ if(out){ setStream(p,aimed(aim).ang,null); beep(330,.12,.06,'triangle',520); } else if(!moved&&p.stream){ setStream(p,null); beep(300,.12,.05,'triangle',180); } }
+  aim=null; };
+cv.onpointercancel=()=>aim=null;
+
+// Aim assist: if the exact angle hits nothing, nudge up to 2.5 degrees to one that does
+function aimed(a){ const base=Math.atan2(a.y-a.p.y,a.x-a.p.x); let first=null;
+  for(const d of [0,.5,-.5,1,-1,1.5,-1.5,2,-2,2.5,-2.5]){ const ang=base+d*Math.PI/180,tr=trace(S,a.p,ang); first=first||{ang,tr}; if(tr.target&&tr.target!==a.p) return {ang,tr}; }
+  return first; }
+function burst(x,y,col,n,sp){ for(let i=0;i<n;i++){ const a=Math.random()*7,v=sp*(.4+Math.random()); fx.push({x,y,vx:Math.cos(a)*v,vy:Math.sin(a)*v,l:.45,m:.45,col}); } }
+function handle(ev){
+  if(ev.k==='hit'){ burst(ev.x,ev.y,ev.c?GOLD:COL[ev.o],ev.c?8:4,ev.c?110:65); beep(ev.c?620:400,.07,ev.c?.04:.02,'square',ev.c?300:260); if(ev.c) shake=Math.max(shake,2); }
+  if(ev.k==='join') burst(ev.x,ev.y,COL[ev.o],3,40);
+  if(ev.k==='clash'){ burst(ev.x,ev.y,'#ffffff',5,70); beep(900,.04,.015,'square',500); }
+  if(ev.k==='hole') burst(ev.x,ev.y,'#a06bff',4,30);
+  if(ev.k==='take'){ burst(ev.x,ev.y,COL[ev.o],30,170); fx.push({ring:1,x:ev.x,y:ev.y,l:.6,m:.6,col:COL[ev.o]}); shake=7; ev.o===ME?beep(392,.3,.08,'triangle',784):beep(260,.35,.08,'sawtooth',90); }
+}
+function circle(x,y,r){ g.beginPath(); g.arc(x,y,r,0,7); }
+function path(tr,alpha){
+  for(let i=0;i<tr.pts.length;i+=15){ const c=tr.pts[i+2]; g.globalAlpha=alpha; g.fillStyle=c?GOLD:'#dff6ff'; circle(tr.pts[i],tr.pts[i+1],c?2.8:2); g.fill(); }
+  g.globalAlpha=1;
+}
+function draw(){
+  g.setTransform(1,0,0,1,0,0); g.fillStyle='#070a16'; g.fillRect(0,0,cv.width,cv.height);
+  const sx=(Math.random()-.5)*shake,sy=(Math.random()-.5)*shake; g.setTransform(view.k,0,0,view.k,view.x+sx*view.k,view.y+sy*view.k);
+  g.fillStyle='#7f8dbd'; for(const [x,y,r] of sky){ g.globalAlpha=r/2.4; circle(x,y,r); g.fill(); } g.globalAlpha=1;
+  if(!S) return;
+  for(const h of S.holes){
+    const gr=g.createRadialGradient(h.x,h.y,C.CORE,h.x,h.y,130); gr.addColorStop(0,'#7a45ff66'); gr.addColorStop(1,'#7a45ff00'); g.fillStyle=gr; circle(h.x,h.y,130); g.fill();
+    g.fillStyle='#ffd05a1f'; circle(h.x,h.y,C.RING); g.fill();
+    g.strokeStyle=GOLD; g.lineWidth=1.5; g.setLineDash([7,6]); g.lineDashOffset=-pulse*14; circle(h.x,h.y,C.RING); g.stroke(); g.setLineDash([]);
+    for(let i=0;i<3;i++){ g.strokeStyle=['#ff9d5c','#c06bff','#5f8bff'][i]; g.lineWidth=2; g.beginPath(); g.arc(h.x,h.y,C.CORE+4+i*5,pulse*(2.4-i*.5)+i*2,pulse*(2.4-i*.5)+i*2+3.6); g.stroke(); }
+    g.fillStyle='#000'; circle(h.x,h.y,C.CORE); g.fill();
+  }
+  for(const p of S.planets) if(p.orbit){ g.strokeStyle='#ffffff14'; g.lineWidth=1; circle(p.orbit[0],p.orbit[1],p.orbit[2]); g.stroke(); }
+  let tr=null; if(aim&&Math.hypot(aim.x-aim.p.x,aim.y-aim.p.y)>C.R+8){ tr=aimed(aim).tr; path(tr,.95); }
+  for(const b of S.balls){
+    g.strokeStyle=b.charged?GOLD:COL[b.owner]; g.globalAlpha=.4; g.lineWidth=3; g.beginPath(); g.moveTo(b.x,b.y); g.lineTo(b.x-b.vx*.09,b.y-b.vy*.09); g.stroke(); g.globalAlpha=1;
+    if(b.charged){ g.fillStyle=GOLD; circle(b.x,b.y,6.5); g.fill(); }
+    g.fillStyle=COL[b.owner]; circle(b.x,b.y,4.3); g.fill();
+  }
+  for(const p of S.planets){
+    const c=COL[p.owner];
+    if(p.stream){ g.strokeStyle=c; g.lineWidth=3; g.globalAlpha=.8; g.beginPath(); g.arc(p.x,p.y,C.R+6,p.stream.ang-.45,p.stream.ang+.45); g.stroke(); g.globalAlpha=1; }
+    const gr=g.createRadialGradient(p.x-9,p.y-10,3,p.x,p.y,C.R); gr.addColorStop(0,'#ffffff'); gr.addColorStop(.25,c); gr.addColorStop(1,'#10162e'); g.fillStyle=gr; circle(p.x,p.y,C.R); g.fill();
+    g.strokeStyle=c; g.lineWidth=2; circle(p.x,p.y,C.R); g.stroke();
+    if(p.rich){ g.strokeStyle='#8dffb0'; g.lineWidth=2.5; g.beginPath(); g.ellipse(p.x,p.y,C.R+13,8,-.35,0,7); g.stroke(); }
+    if((aim&&aim.p===p)||(tr&&tr.target===p)){ g.strokeStyle=tr&&tr.target===p&&tr.charged&&p.owner!==ME?GOLD:'#fff'; g.lineWidth=2.5; circle(p.x,p.y,C.R+10+Math.sin(pulse*7)*2); g.stroke(); }
+    g.font='700 18px system-ui,sans-serif'; g.textAlign='center'; g.textBaseline='middle'; g.lineWidth=4; g.strokeStyle='#070a16cc'; const n=Math.floor(p.n)+''; g.strokeText(n,p.x,p.y+1); g.fillStyle='#fff'; g.fillText(n,p.x,p.y+1);
+  }
+  for(const f of fx){ g.globalAlpha=Math.max(0,f.l/f.m); if(f.ring){ g.strokeStyle=f.col; g.lineWidth=4; circle(f.x,f.y,C.R+(1-f.l/f.m)*70); g.stroke(); } else { g.fillStyle=f.col; circle(f.x,f.y,2.2); g.fill(); } } g.globalAlpha=1;
+}
+function frame(now){
+  const dt=Math.min(.05,(now-last)/1000||0); last=now; pulse+=dt;
+  if(S&&!ended){
+    if(aim&&aim.p.owner!==ME) aim=null;
+    acc+=dt*(aim?C.SLOW:1);
+    while(acc>=C.DT){ acc-=C.DT; step(S); S.events.forEach(handle); S.events=[]; if(S.over){ finish(); break; } }
+  }
+  for(const f of fx){ f.l-=dt; if(!f.ring){ f.x+=f.vx*dt; f.y+=f.vy*dt; } } fx=fx.filter(f=>f.l>0); shake*=Math.pow(.002,dt);
+  draw(); requestAnimationFrame(frame);
+}
+menu(); requestAnimationFrame(frame);
+</script>
+</body>
+</html>
